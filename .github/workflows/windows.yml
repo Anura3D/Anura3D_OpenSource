@@ -1,0 +1,128 @@
+name: Windows build and release
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Intel Fortran and oneMKL
+        shell: pwsh
+        run: |
+          $installers = @(
+              @{
+                  Name = 'Fortran'
+                  Url = 'https://registrationcenter-download.intel.com/akdlm/IRC_NAS/0dc56e76-d2c0-4bb8-9c83-c2ee3952b855/intel-fortran-compiler-2025.2.1.11_offline.exe'
+                  Sha256 = 'D16B495FBF47809ECC177D778DA1D69B3AF1D77BB233C78457F92D206F0FD8F7'
+              }, @{
+                  Name = 'oneMKL'
+                  Url = 'https://registrationcenter-download.intel.com/akdlm/IRC_NAS/307bccae-8631-4712-8999-02a8abf51994/intel-onemkl-2025.2.0.630_offline.exe'
+                  Sha256 = '02E869D3DF9CE9BAC2CC635A84ADB010647556C89A55CF27850240712B94F7E8'
+              }
+          )
+          foreach ($installer in $installers) {
+              $path = Join-Path $env:RUNNER_TEMP "$($installer.Name).exe"
+              curl.exe --fail --location --retry 3 --output $path $installer.Url
+              if ($LASTEXITCODE -ne 0 -or (Get-FileHash $path).Hash -ne $installer.Sha256) {
+                  throw "Download or checksum failed for $($installer.Name)"
+              }
+              $process = Start-Process -FilePath $path -ArgumentList '-s -a --silent --eula accept' -Wait -PassThru
+              if ($process.ExitCode -ne 0) {
+                  throw "$($installer.Name) installer exited with $($process.ExitCode)"
+              }
+              Remove-Item $path
+          }
+
+      - name: Build the Visual Studio solution
+        shell: cmd
+        run: |
+          call "%ProgramFiles(x86)%\Intel\oneAPI\setvars.bat"
+          if errorlevel 1 exit /b 1
+          where ifx || exit /b 1
+          cd src\VS
+          "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\devenv.com" Anura3D.sln /Build "Release|x64"
+
+      - name: Stage the GiD Windows package
+        shell: pwsh
+        run: |
+          $problemType = Get-ChildItem src/GiD_Problemtype -Directory -Filter 'Anura3D_*.gid' | Select-Object -First 1
+          $package = Join-Path $env:RUNNER_TEMP $problemType.Name
+          Copy-Item $problemType.FullName $package -Recurse
+          $executable = "$([IO.Path]::GetFileNameWithoutExtension($problemType.Name)).exe"
+          Copy-Item "src/VS/Release/$executable" "$package/exec/"
+          Get-ChildItem src/VS/Release -File -Filter '*.dll' -Recurse | Copy-Item -Destination "$package/dll/"
+          Copy-Item lgpl-3.0.txt $package
+          "Source: https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA" |
+              Set-Content "$package/SOURCE.txt"
+          "ANURA_PACKAGE=$package" >> $env:GITHUB_ENV
+          "ANURA_EXE=$executable" >> $env:GITHUB_ENV
+
+      - name: Smoke test the packaged solver
+        shell: pwsh
+        run: |
+          $testDir = Join-Path $env:RUNNER_TEMP 'anura-smoke'
+          New-Item -ItemType Directory $testDir | Out-Null
+          Copy-Item "$env:ANURA_PACKAGE/exec/$env:ANURA_EXE" $testDir
+          Copy-Item "$env:ANURA_PACKAGE/dll/*.dll" $testDir
+          $model = 'Oedometric2D'
+          $benchmark = "manuals/Tutorial Benchmarks/Chapter 3 - 1D consolidation (oedometer)/$model.gid"
+          Copy-Item "$benchmark/$model.CPS_001", "$benchmark/$model.GOM_stage0" $testDir
+          '$$END' | Set-Content "$testDir/$model.OPD_stage0" -Encoding ascii
+          Set-Location $testDir
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          & ".\$env:ANURA_EXE" $model | Tee-Object -FilePath solver.log
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Quiet -SimpleMatch 'Calculation finished.' solver.log)) {
+              throw 'The packaged solver did not complete the tutorial benchmark.'
+          }
+
+      - name: Archive the tested package
+        shell: pwsh
+        run: |
+          $zip = 'Anura3D-windows-x64.zip'
+          Compress-Archive -Path $env:ANURA_PACKAGE -DestinationPath $zip
+          $hash = (Get-FileHash $zip).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content "$zip.sha256" -Encoding ascii
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Anura3D-windows-x64
+          path: |
+            Anura3D-windows-x64.zip
+            Anura3D-windows-x64.zip.sha256
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'Anura3D/Anura3D_OpenSource'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Anura3D-windows-x64
+
+      - name: Attach the package to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Anura3D-windows-x64.zip Anura3D-windows-x64.zip.sha256 --clobber
+          else
+            gh release create "$TAG" Anura3D-windows-x64.zip Anura3D-windows-x64.zip.sha256 \
+              --verify-tag --generate-notes
+          fi
