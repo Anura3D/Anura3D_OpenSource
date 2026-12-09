@@ -38,11 +38,23 @@ jobs:
               if ($LASTEXITCODE -ne 0 -or (Get-FileHash $path).Hash -ne $installer.Sha256) {
                   throw "Download or checksum failed for $($installer.Name)"
               }
-              $process = Start-Process -FilePath $path -ArgumentList '-s -a --silent --eula accept' -Wait -PassThru
+              $directory = Join-Path $env:RUNNER_TEMP $installer.Name
+              Write-Host "Extracting $($installer.Name)"
+              $arguments = @('-s', '-x', '-f', $directory)
+              $process = Start-Process -FilePath $path -ArgumentList $arguments -Wait -PassThru
               if ($process.ExitCode -ne 0) {
-                  throw "$($installer.Name) installer exited with $($process.ExitCode)"
+                  throw "$($installer.Name) extraction exited with $($process.ExitCode)"
               }
               Remove-Item $path
+              Write-Host "Installing $($installer.Name)"
+              & "$directory/bootstrapper.exe" -s --action install --eula=accept "--log-dir=$directory" | Out-Host
+              if ($LASTEXITCODE -ne 0) {
+                  Get-ChildItem $directory -File -Filter '*.log' | ForEach-Object {
+                      Get-Content $_.FullName -Tail 40
+                  }
+                  throw "$($installer.Name) installer exited with $LASTEXITCODE"
+              }
+              Remove-Item $directory -Recurse -Force
           }
 
       - name: Build the Visual Studio solution
